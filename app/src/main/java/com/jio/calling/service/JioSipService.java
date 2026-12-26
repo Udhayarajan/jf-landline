@@ -56,6 +56,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     public static final String ACTION_SWITCH_WIFI = "com.jio.calling.action.SWITCH_WIFI";
     private static final String ACTION_CALL_AUDIO = "com.jio.calling.action.CALL_AUDIO";
     public static final String EXTRA_PHONE_NUMBER = "extra_phone_number";
+    public static final String EXTRA_IS_VIDEO = "extra_is_video";
     public static final String EXTRA_SSID = "extra_ssid";
     private static final String ACTION_KEEPALIVE_ALARM = "com.jio.calling.action.KEEPALIVE_ALARM";
 
@@ -75,7 +76,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     private boolean microphoneNeeded = false;
 
     /**
-     * Claims microphone access for a call handled by the system dialer, when no activity of ours is visible.
+     * Claims microphone (and, for video calls, camera) access for a call handled by the system dialer, when no activity of ours is visible.
      * Must be called while Telecom is bound to JioConnectionService: that binding is what lets a
      * background app start a microphone foreground service. It has to go through startForegroundService()
      * because Android 11 only re-evaluates microphone access there, not on repeated startForeground() calls.
@@ -151,9 +152,11 @@ public class JioSipService extends Service implements JioRegistrationListener, J
                 return START_STICKY;
             } else if (ACTION_MAKE_CALL.equals(action)) {
                 String number = intent.getStringExtra(EXTRA_PHONE_NUMBER);
+                boolean isVideo = intent.getBooleanExtra(EXTRA_IS_VIDEO, false);
                 if (number != null && !number.isEmpty()) {
                     acquireIncomingWakeLock();
-                    sipManager.makeCall(number);
+                    sipManager.setUsingTelecomCall(false);
+                    sipManager.makeCall(number, isVideo);
                 }
                 return START_STICKY;
             } else if (ACTION_HANGUP_CALL.equals(action)) {
@@ -569,29 +572,49 @@ public class JioSipService extends Service implements JioRegistrationListener, J
         }
 
         int phoneCall = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
-        // Android 11+ feeds silence to background apps unless the microphone type is active
+        // Android 11+ feeds silence to background apps unless the microphone type is active,
+        // and blocks their camera unless the camera type is active
         if (microphoneNeeded && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
-                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            int microphone = 0;
+            if (hasPermission(android.Manifest.permission.RECORD_AUDIO)) {
+                microphone = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            } else {
+                Log.e(TAG, "RECORD_AUDIO not granted, caller will not hear us");
+            }
+            // Kept for the whole video call, so the camera can be turned off and on again in the background
+            if (sipManager.isActiveCallVideo() && hasPermission(android.Manifest.permission.CAMERA)) {
                 try {
-                    startForeground(id, notification,
-                            phoneCall | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    startForeground(id, notification, phoneCall | microphone
+                            | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+                    Log.i(TAG, "Foreground service running with camera type (microphone=" + (microphone != 0) + ")");
+                    return;
+                } catch (Exception e) {
+                    // Retry without the camera: losing video must not cost us the microphone
+                    Log.e(TAG, "Camera foreground type denied, caller may not see us: " + e.getMessage());
+                }
+            }
+            if (microphone != 0) {
+                try {
+                    startForeground(id, notification, phoneCall | microphone);
                     Log.i(TAG, "Foreground service running with microphone type");
                     return;
                 } catch (Exception e) {
                     Log.e(TAG, "Microphone foreground type denied, caller may not hear us: " + e.getMessage());
                 }
-            } else {
-                Log.e(TAG, "RECORD_AUDIO not granted, caller will not hear us");
             }
         }
 
-        // Never use the untyped overload here: it claims every manifest type, including microphone
+        // Never use the untyped overload here: it claims every manifest type, including microphone and camera
         try {
             startForeground(id, notification, phoneCall);
         } catch (Exception e) {
             Log.e(TAG, "Could not start foreground service: " + e.getMessage(), e);
         }
+    }
+
+    private boolean hasPermission(String permission) {
+        return androidx.core.content.ContextCompat.checkSelfPermission(this, permission)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
     private void setMicrophoneNeeded(boolean needed) {
@@ -672,23 +695,31 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     // --- JioCallListener ---
     @Override
     public void onCallIncoming(String remoteNumber, String remoteDisplayName) {
-        Log.i(TAG, "Incoming call received: " + remoteNumber + " (" + remoteDisplayName + ")");
+        boolean isVideo = sipManager != null && sipManager.isActiveCallVideo();
+        Log.i(TAG, "Incoming call received: " + remoteNumber + " (" + remoteDisplayName + "), video=" + isVideo);
 
         acquireIncomingWakeLock();
 
         // If Telecom integration and System In-Call UI is enabled on Android 6.0+, route through Telecom
-        if (JioTelecomManager.isSupported() && AppPreferences.isTelecomEnabled(this) && AppPreferences.isUseTelecomUiEnabled(this)) {
-            boolean handled = JioTelecomManager.addNewIncomingCall(this, remoteNumber, remoteDisplayName);
+        if (JioTelecomManager.isSupported() && AppPreferences.isTelecomEnabled(this)
+                && AppPreferences.isUseTelecomUiEnabled(this)
+                && JioTelecomManager.isPhoneAccountEnabled(this)) {
+            boolean handled = JioTelecomManager.addNewIncomingCall(this, remoteNumber, remoteDisplayName, isVideo);
             if (handled) {
                 Log.i(TAG, "Incoming call routed via Android Telecom system UI");
                 return;
             }
         }
 
-        // Default / Legacy / KitKat UI: launch IncomingCallActivity overlay
+        if (sipManager != null) {
+            sipManager.setUsingTelecomCall(false);
+        }
+
+        // Default / Legacy / Custom UI: launch IncomingCallActivity overlay
         Intent incoming = new Intent(this, IncomingCallActivity.class);
         incoming.putExtra("REMOTE_NUMBER", remoteNumber);
         incoming.putExtra("REMOTE_NAME", remoteDisplayName);
+        incoming.putExtra("IS_VIDEO", isVideo);
         incoming.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         startActivity(incoming);
     }
@@ -697,12 +728,15 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     public void onCallConnecting() {
         acquireCallWakeLock();
         setMicrophoneNeeded(true);
-        if (com.jio.calling.telecom.JioTelecomManager.isSupported() && AppPreferences.isUseTelecomUiEnabled(this)) {
-            Log.i(TAG, "onCallConnecting: System Telecom In-Call UI is enabled, skipping InCallActivity");
+        if (sipManager != null && sipManager.isUsingTelecomCall()
+                && com.jio.calling.telecom.JioTelecomManager.isSupported()
+                && AppPreferences.isUseTelecomUiEnabled(this)) {
+            Log.i(TAG, "onCallConnecting: System Telecom In-Call UI is active, skipping InCallActivity");
             return;
         }
         Intent inCall = new Intent(this, InCallActivity.class);
-        inCall.putExtra(InCallActivity.EXTRA_NUMBER, sipManager.getActiveCallNumber());
+        inCall.putExtra(InCallActivity.EXTRA_NUMBER, sipManager != null ? sipManager.getActiveCallNumber() : "");
+        inCall.putExtra(InCallActivity.EXTRA_IS_VIDEO, sipManager != null && sipManager.isActiveCallVideo());
         inCall.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(inCall);
     }
@@ -714,6 +748,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     @Override public void onCallEstablished() {
         acquireCallWakeLock();
         setMicrophoneNeeded(true);
+        updateNotification("In call...");
     }
 
     @Override public void onCallTerminated(String reason) {
@@ -721,6 +756,10 @@ public class JioSipService extends Service implements JioRegistrationListener, J
         releaseCallWakeLock();
         if (!sipManager.isCallActive()) {
             setMicrophoneNeeded(false);
+        }
+        if (sipManager != null && sipManager.isRegistered()) {
+            String number = sipManager.getCurrentAccount() != null ? sipManager.getCurrentAccount().getMsisdn() : "";
+            updateNotification("Connected: " + number);
         }
     }
 
