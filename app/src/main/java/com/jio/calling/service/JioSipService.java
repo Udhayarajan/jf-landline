@@ -54,6 +54,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     public static final String ACTION_HANGUP_CALL = "com.jio.calling.action.HANGUP_CALL";
     public static final String ACTION_ANSWER_CALL = "com.jio.calling.action.ANSWER_CALL";
     public static final String ACTION_SWITCH_WIFI = "com.jio.calling.action.SWITCH_WIFI";
+    private static final String ACTION_CALL_AUDIO = "com.jio.calling.action.CALL_AUDIO";
     public static final String EXTRA_PHONE_NUMBER = "extra_phone_number";
     public static final String EXTRA_SSID = "extra_ssid";
     private static final String ACTION_KEEPALIVE_ALARM = "com.jio.calling.action.KEEPALIVE_ALARM";
@@ -68,6 +69,26 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     private BroadcastReceiver networkReceiver;
     private PendingIntent keepAlivePendingIntent;
     private BroadcastReceiver keepAliveReceiver;
+    private String notificationText = "Starting Jio Landline...";
+    // True only during a call. The microphone foreground type must not be claimed while idle:
+    // Android 14+ throws if it is requested from the background outside of a call.
+    private boolean microphoneNeeded = false;
+
+    /**
+     * Claims microphone access for a call handled by the system dialer, when no activity of ours is visible.
+     * Must be called while Telecom is bound to JioConnectionService: that binding is what lets a
+     * background app start a microphone foreground service. It has to go through startForegroundService()
+     * because Android 11 only re-evaluates microphone access there, not on repeated startForeground() calls.
+     */
+    public static void requestCallAudio(Context context) {
+        try {
+            Intent intent = new Intent(context, JioSipService.class);
+            intent.setAction(ACTION_CALL_AUDIO);
+            androidx.core.content.ContextCompat.startForegroundService(context, intent);
+        } catch (Exception e) {
+            Log.e(TAG, "Could not request call microphone access: " + e.getMessage(), e);
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -75,7 +96,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
         Log.i(TAG, "Creating JioSipService");
 
         createNotificationChannel();
-        startForeground(NOTIFICATION_ID, buildNotification("Starting Jio Landline..."));
+        safeStartForeground(NOTIFICATION_ID, buildNotification(notificationText));
 
         initLocks();
         acquireWifiLockIfConnected();
@@ -101,11 +122,16 @@ public class JioSipService extends Service implements JioRegistrationListener, J
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        safeStartForeground(NOTIFICATION_ID, buildNotification("Starting Jio Landline..."));
+        if (intent != null && ACTION_CALL_AUDIO.equals(intent.getAction()) && sipManager.isCallActive()) {
+            microphoneNeeded = true;
+        }
+        safeStartForeground(NOTIFICATION_ID, buildNotification(notificationText));
 
         if (intent != null) {
             String action = intent.getAction();
-            if (ACTION_STOP.equals(action)) {
+            if (ACTION_CALL_AUDIO.equals(action)) {
+                return START_STICKY;
+            } else if (ACTION_STOP.equals(action)) {
                 stopSelf();
                 return START_NOT_STICKY;
             } else if (ACTION_SWITCH_WIFI.equals(action)) {
@@ -532,26 +558,46 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     }
 
     private void updateNotification(String text) {
+        notificationText = text;
         safeStartForeground(NOTIFICATION_ID, buildNotification(text));
     }
 
     private void safeStartForeground(int id, Notification notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                int type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
-                if (Build.VERSION.SDK_INT >= 34) { // Android 14+
-                    if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
-                            == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                        type |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                    }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(id, notification);
+            return;
+        }
+
+        int phoneCall = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
+        // Android 11+ feeds silence to background apps unless the microphone type is active
+        if (microphoneNeeded && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                try {
+                    startForeground(id, notification,
+                            phoneCall | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    Log.i(TAG, "Foreground service running with microphone type");
+                    return;
+                } catch (Exception e) {
+                    Log.e(TAG, "Microphone foreground type denied, caller may not hear us: " + e.getMessage());
                 }
-                startForeground(id, notification, type);
-                return;
-            } catch (Exception e) {
-                Log.w(TAG, "Could not startForeground with types: " + e.getMessage());
+            } else {
+                Log.e(TAG, "RECORD_AUDIO not granted, caller will not hear us");
             }
         }
-        startForeground(id, notification);
+
+        // Never use the untyped overload here: it claims every manifest type, including microphone
+        try {
+            startForeground(id, notification, phoneCall);
+        } catch (Exception e) {
+            Log.e(TAG, "Could not start foreground service: " + e.getMessage(), e);
+        }
+    }
+
+    private void setMicrophoneNeeded(boolean needed) {
+        if (microphoneNeeded == needed) return;
+        microphoneNeeded = needed;
+        safeStartForeground(NOTIFICATION_ID, buildNotification(notificationText));
     }
 
     private void registerNetworkMonitor() {
@@ -650,6 +696,7 @@ public class JioSipService extends Service implements JioRegistrationListener, J
     @Override
     public void onCallConnecting() {
         acquireCallWakeLock();
+        setMicrophoneNeeded(true);
         if (com.jio.calling.telecom.JioTelecomManager.isSupported() && AppPreferences.isUseTelecomUiEnabled(this)) {
             Log.i(TAG, "onCallConnecting: System Telecom In-Call UI is enabled, skipping InCallActivity");
             return;
@@ -666,11 +713,15 @@ public class JioSipService extends Service implements JioRegistrationListener, J
 
     @Override public void onCallEstablished() {
         acquireCallWakeLock();
+        setMicrophoneNeeded(true);
     }
 
     @Override public void onCallTerminated(String reason) {
         Log.i(TAG, "Call terminated in service: " + reason);
         releaseCallWakeLock();
+        if (!sipManager.isCallActive()) {
+            setMicrophoneNeeded(false);
+        }
     }
 
     @Override

@@ -11,6 +11,7 @@ import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.util.Log;
 
+import com.jio.calling.service.JioSipService;
 import com.jio.calling.sip.JioSipManager;
 
 /**
@@ -33,6 +34,8 @@ public class JioConnectionService extends ConnectionService {
         JioConnection connection = new JioConnection(this, number, false);
         connection.setInitializing();
         connection.setDialing();
+
+        JioSipService.requestCallAudio(this);
 
         // Initiate SIP call via JioSipManager
         JioSipManager sipManager = JioSipManager.getInstance(this);

@@ -605,6 +605,7 @@ public class JioSipManager {
             notifyCallConnecting();
         } catch (Exception e) {
             Log.e(TAG, "Failed to initiate native call: " + e.getMessage(), e);
+            isCallActive = false;
             notifyCallTerminated("Call Failed: " + e.getMessage());
         }
     }

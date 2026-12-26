@@ -9,6 +9,7 @@ import android.telecom.DisconnectCause;
 import android.telecom.TelecomManager;
 import android.util.Log;
 
+import com.jio.calling.service.JioSipService;
 import com.jio.calling.sip.JioCallListener;
 import com.jio.calling.sip.JioSipManager;
 
@@ -42,6 +43,7 @@ public class JioConnection extends Connection implements JioCallListener {
     @Override
     public void onAnswer() {
         Log.i(TAG, "Telecom onAnswer called");
+        JioSipService.requestCallAudio(context);
         sipManager.answerCall();
         setActive();
     }
